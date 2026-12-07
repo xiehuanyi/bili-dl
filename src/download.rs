@@ -3,7 +3,7 @@
 use crate::api::{best_audio, AudioStream, Bili, Page, Video, WEB};
 use crate::Result;
 use anyhow::{anyhow, bail, Context};
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE, REFERER};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, ORIGIN, RANGE, REFERER};
 use reqwest::StatusCode;
 use serde::Serialize;
 use std::io::SeekFrom;
@@ -130,8 +130,10 @@ impl Bili {
         Ok(())
     }
 
-    /// Downloads one track to `dest` through `dest.part`, resuming with Range
-    /// requests and moving on to the backup URLs when a connection fails.
+    /// Downloads one track to `dest` through `dest.part`. Every request asks
+    /// for a bounded byte range (Bilibili's backup CDN answers HTTP 567 to
+    /// requests without one); a failed request resumes where it stopped, on the
+    /// next URL.
     pub async fn download(
         &self,
         stream: &AudioStream,
@@ -155,75 +157,157 @@ impl Bili {
 
     async fn fetch_to(&self, urls: &[String], part: &Path, progress: &mut impl FnMut(u64, Option<u64>)) -> Result<()> {
         let mut file = tokio::fs::File::create(part).await.with_context(|| format!("写不了文件 {}", part.display()))?;
-        let mut written = 0u64;
-        let mut total: Option<u64> = None;
-        let mut last_err = anyhow!("下载失败");
-        for attempt in 0..6usize {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
+        let mut st = Fetch { written: 0, total: None };
+        let mut url = 0usize;
+        let mut failures = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        loop {
+            if st.total.is_some_and(|t| st.written >= t) {
+                break;
             }
-            let url = &urls[attempt % urls.len()];
-            let mut req = self.http.get(url).header(REFERER, WEB).header(ACCEPT_ENCODING, "identity");
-            if written > 0 {
-                req = req.header(RANGE, format!("bytes={written}-"));
+            if failures >= MAX_FAILURES {
+                bail!("下载失败：{}", summarize(&errors));
             }
-            let mut resp = match tokio::time::timeout(Duration::from_secs(20), req.send()).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    last_err = anyhow!(e).context("连不上音频服务器");
-                    continue;
-                }
-                Err(_) => {
-                    last_err = anyhow!("连接音频服务器超时");
-                    continue;
-                }
-            };
-            let status = resp.status();
-            if status == StatusCode::PARTIAL_CONTENT && written > 0 {
-                let range_total = resp
-                    .headers()
-                    .get(CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.rsplit('/').next())
-                    .and_then(|t| t.parse().ok());
-                total = range_total.or(total);
-            } else if status.is_success() {
-                // A fresh start, or a server that ignored the Range.
-                if written > 0 {
-                    file.set_len(0).await?;
-                    file.seek(SeekFrom::Start(0)).await?;
-                    written = 0;
-                }
-                total = resp.content_length().filter(|&n| n > 0);
-            } else {
-                last_err = anyhow!("音频服务器返回 HTTP {status}");
-                continue;
+            if failures > 0 {
+                tokio::time::sleep(Duration::from_millis(300 * failures as u64)).await;
             }
-            progress(written, total);
-            let res = loop {
-                match tokio::time::timeout(Duration::from_secs(30), resp.chunk()).await {
-                    Ok(Ok(Some(c))) => {
-                        file.write_all(&c).await?;
-                        written += c.len() as u64;
-                        progress(written, total);
-                    }
-                    Ok(Ok(None)) => break Ok(()),
-                    Ok(Err(e)) => break Err(anyhow!(e).context("下载中断")),
-                    Err(_) => break Err(anyhow!("下载卡住了（30 秒没有数据）")),
+            let u = &urls[url % urls.len()];
+            match self.fetch_chunk(u, &mut file, &mut st, progress).await {
+                Ok(Step::More) => failures = 0,
+                Ok(Step::Done) => break,
+                Err(e) => {
+                    errors.push(format!("{}：{e:#}", host_of(u)));
+                    failures += 1;
+                    url += 1;
                 }
-            };
-            match res {
-                Ok(()) if written == 0 => last_err = anyhow!("下载到的文件是空的"),
-                Ok(()) if total.map_or(true, |t| written >= t) => {
-                    file.flush().await?;
-                    return Ok(());
-                }
-                Ok(()) => last_err = anyhow!("连接提前断开（{written} / {} 字节）", total.unwrap_or(0)),
-                Err(e) => last_err = e,
             }
         }
-        Err(last_err)
+        if st.written == 0 {
+            bail!("下载到的文件是空的");
+        }
+        file.flush().await?;
+        Ok(())
     }
+
+    /// One ranged request, appended to `file`.
+    async fn fetch_chunk(
+        &self,
+        url: &str,
+        file: &mut tokio::fs::File,
+        st: &mut Fetch,
+        progress: &mut impl FnMut(u64, Option<u64>),
+    ) -> Result<Step> {
+        let start = st.written;
+        let end = match st.total {
+            Some(t) => (start + CHUNK).min(t) - 1,
+            None => start + CHUNK - 1,
+        };
+        let req = self
+            .http
+            .get(url)
+            .header(REFERER, WEB)
+            .header(ORIGIN, "https://www.bilibili.com")
+            .header(ACCEPT_ENCODING, "identity")
+            .header(RANGE, format!("bytes={start}-{end}"));
+        let mut resp = match tokio::time::timeout(Duration::from_secs(20), req.send()).await {
+            Ok(r) => r.context("连不上")?,
+            Err(_) => bail!("连接超时"),
+        };
+        let status = resp.status();
+        let whole = match status {
+            StatusCode::PARTIAL_CONTENT => {
+                let range =
+                    resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(parse_content_range);
+                let Some((from, total)) = range else { bail!("服务器没说明返回的是哪一段") };
+                if from != start {
+                    bail!("服务器返回的分段位置不对（要 {start}，给了 {from}）");
+                }
+                st.total = total.or(st.total);
+                false
+            }
+            StatusCode::OK => {
+                // The Range was ignored and this is the whole file.
+                if start > 0 {
+                    file.set_len(0).await?;
+                    file.seek(SeekFrom::Start(0)).await?;
+                    st.written = 0;
+                }
+                st.total = resp.content_length().filter(|&n| n > 0);
+                true
+            }
+            StatusCode::RANGE_NOT_SATISFIABLE if start > 0 && st.total.is_none() => return Ok(Step::Done),
+            s if s.as_u16() == 567 => bail!("HTTP 567（CDN 拒绝访问）"),
+            s => bail!("HTTP {s}"),
+        };
+        progress(st.written, st.total);
+        let before = st.written;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(30), resp.chunk()).await {
+                Ok(Ok(Some(c))) => {
+                    file.write_all(&c).await?;
+                    st.written += c.len() as u64;
+                    progress(st.written, st.total);
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => return Err(anyhow!(e).context("下载中断")),
+                Err(_) => bail!("30 秒没有收到数据"),
+            }
+        }
+        let got = st.written - before;
+        if whole {
+            return match st.total {
+                Some(t) if st.written < t => bail!("连接提前断开（{} / {t} 字节）", st.written),
+                _ => Ok(Step::Done),
+            };
+        }
+        if got == 0 {
+            bail!("服务器返回了空的分段");
+        }
+        // Without a known size, a short slice means the end of the file.
+        if st.total.is_none() && got < end - start + 1 {
+            return Ok(Step::Done);
+        }
+        Ok(Step::More)
+    }
+}
+
+/// Bytes asked for per request.
+const CHUNK: u64 = 4 << 20;
+/// Failed requests in a row before giving up.
+const MAX_FAILURES: usize = 8;
+
+struct Fetch {
+    written: u64,
+    total: Option<u64>,
+}
+
+enum Step {
+    More,
+    Done,
+}
+
+/// "bytes 0-99/1000" → (0, Some(1000)); "bytes 0-99/*" → (0, None).
+fn parse_content_range(v: &str) -> Option<(u64, Option<u64>)> {
+    let rest = v.trim().strip_prefix("bytes")?.trim_start();
+    let (range, total) = rest.split_once('/')?;
+    let from = range.split_once('-')?.0.trim().parse().ok()?;
+    Some((from, total.trim().parse().ok()))
+}
+
+fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| url.into())
+}
+
+/// The distinct failures, at most three.
+fn summarize(errors: &[String]) -> String {
+    let mut seen: Vec<&String> = Vec::new();
+    for e in errors.iter().rev() {
+        if !seen.contains(&e) {
+            seen.push(e);
+        }
+    }
+    seen.truncate(3);
+    seen.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("；")
 }
 
 #[cfg(test)]
@@ -263,5 +347,126 @@ mod tests {
         let v = video(&long, "UP", &["x"]);
         let name = file_name(&v, &v.pages[0]);
         assert!(name.len() <= 204 && name.ends_with(".m4a"), "{}", name.len());
+    }
+
+    #[test]
+    fn content_range() {
+        assert_eq!(parse_content_range("bytes 0-99/1000"), Some((0, Some(1000))));
+        assert_eq!(parse_content_range("bytes 4194304-8388607/9000000"), Some((4194304, Some(9000000))));
+        assert_eq!(parse_content_range("bytes 5-9/*"), Some((5, None)));
+        assert_eq!(parse_content_range("items 0-1/2"), None);
+    }
+
+    /// How the fake CDN behaves.
+    #[derive(Clone, Copy)]
+    enum Cdn {
+        /// 567 without a Range header; 206 with at most `cap` bytes otherwise.
+        NeedsRange { cap: usize },
+        /// Ignores Range: always 200 with the whole file.
+        Whole,
+    }
+
+    async fn serve(data: std::sync::Arc<Vec<u8>>, mode: Cdn) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let data = data.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = sock.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                    let range = head.lines().find_map(|l| l.strip_prefix("range: bytes=")).map(|r| {
+                        let (a, b) = r.trim().split_once('-').unwrap();
+                        (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap_or(usize::MAX))
+                    });
+                    let len = data.len();
+                    let (head, body): (String, &[u8]) = match (mode, range) {
+                        (Cdn::NeedsRange { .. }, None) => {
+                            ("HTTP/1.1 567 Restricted Access\r\nContent-Length: 0".into(), &[])
+                        }
+                        (Cdn::NeedsRange { cap }, Some((a, b))) => {
+                            let b = b.min(a.saturating_add(cap - 1)).min(len - 1);
+                            (
+                                format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{len}\r\nContent-Length: {}", b - a + 1),
+                                &data[a..=b],
+                            )
+                        }
+                        (Cdn::Whole, _) => (format!("HTTP/1.1 200 OK\r\nContent-Length: {len}"), &data[..]),
+                    };
+                    let _ = sock.write_all(format!("{head}\r\nConnection: close\r\n\r\n").as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+        format!("http://{addr}/a.m4s")
+    }
+
+    async fn fetch(urls: Vec<String>, name: &str) -> (Result<()>, Vec<u8>, u64) {
+        let dir = std::env::temp_dir().join(format!("bili-dl-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join(name);
+        let stream = AudioStream {
+            id: 30280,
+            kind: crate::AudioKind::Aac,
+            bandwidth: 192_000,
+            codecs: "mp4a.40.2".into(),
+            urls,
+        };
+        let mut last = 0;
+        let r = Bili::new().unwrap().download(&stream, &dest, &mut |done, _| last = done).await;
+        let bytes = std::fs::read(&dest).unwrap_or_default();
+        let _ = std::fs::remove_file(&dest);
+        (r, bytes, last)
+    }
+
+    fn sample() -> std::sync::Arc<Vec<u8>> {
+        std::sync::Arc::new((0..9_500_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect())
+    }
+
+    #[tokio::test]
+    async fn ranged_cdn_with_a_dead_first_url() {
+        let data = sample();
+        let good = serve(data.clone(), Cdn::NeedsRange { cap: usize::MAX }).await;
+        let (r, bytes, last) = fetch(vec!["http://127.0.0.1:1/dead.m4s".into(), good], "a.m4a").await;
+        r.unwrap();
+        assert_eq!(bytes.len(), data.len());
+        assert!(bytes == *data);
+        assert_eq!(last, data.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn cdn_that_returns_short_slices() {
+        let data = sample();
+        let url = serve(data.clone(), Cdn::NeedsRange { cap: 1_000_000 }).await;
+        let (r, bytes, _) = fetch(vec![url], "b.m4a").await;
+        r.unwrap();
+        assert!(bytes == *data);
+    }
+
+    #[tokio::test]
+    async fn cdn_that_ignores_range() {
+        let data = sample();
+        let url = serve(data.clone(), Cdn::Whole).await;
+        let (r, bytes, _) = fetch(vec![url], "c.m4a").await;
+        r.unwrap();
+        assert!(bytes == *data);
+    }
+
+    #[tokio::test]
+    async fn reports_every_host_that_failed() {
+        let (r, bytes, _) = fetch(vec!["http://127.0.0.1:1/x.m4s".into()], "d.m4a").await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.starts_with("下载失败：127.0.0.1："), "{e}");
+        assert!(bytes.is_empty(), "the .part file is removed and nothing is left behind");
     }
 }

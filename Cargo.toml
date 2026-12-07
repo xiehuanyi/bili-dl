@@ -34,3 +34,6 @@ required-features = ["cli"]
 [profile.release]
 strip = true
 lto = "thin"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "macros", "rt-multi-thread"] }
