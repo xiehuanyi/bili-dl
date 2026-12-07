@@ -1,0 +1,5 @@
+{"code":0,"message":"0","ttl":1,"data":{"seid":"1","page":1,"pagesize":20,"numResults":1000,"numPages":50,"suggest_keyword":"","rqt_type":"search","result":[
+ {"type":"video","id":80433022,"author":"某UP主","mid":1,"typename":"音乐","arcurl":"http://www.bilibili.com/video/av80433022","aid":80433022,"bvid":"BV1GJ411x7h7","title":"【4K修复】<em class=\"keyword\">周杰伦</em> - <em class=\"keyword\">晴天</em> MV &amp; 现场","description":"","pic":"//i0.hdslb.com/bfs/archive/abc.jpg","play":1234567,"video_review":100,"favorites":1,"tag":"","review":1,"pubdate":1577000000,"senddate":1577000000,"duration":"4:38"},
+ {"type":"ketang","title":"课程","bvid":""},
+ {"type":"video","author":"另一个UP","aid":2,"bvid":"BV1xx411c7mD","title":"晴天 一小时循环","pic":"http://i2.hdslb.com/bfs/archive/x.jpg","play":"9876","duration":"62:05"}
+]}}

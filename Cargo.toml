@@ -1,0 +1,36 @@
+[package]
+name = "bili-dl"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+description = "Lightweight Bilibili audio downloader: finds links in share text, searches, and saves the DASH audio track."
+repository = "https://github.com/xiehuanyi/bili-dl"
+keywords = ["bilibili", "downloader", "audio"]
+categories = ["command-line-utilities", "multimedia::audio"]
+
+[features]
+default = ["cli", "tags"]
+# The `bili-dl` command-line tool.
+cli = ["tokio/rt-multi-thread", "tokio/macros"]
+# Writes title / artist / cover into the downloaded file.
+tags = ["dep:lofty"]
+
+[dependencies]
+anyhow = "1"
+md-5 = "0.10"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "json", "cookies"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "fs", "io-util", "time", "sync"] }
+urlencoding = "2"
+lofty = { version = "0.26", optional = true }
+
+[[bin]]
+name = "bili-dl"
+required-features = ["cli"]
+
+[profile.release]
+strip = true
+lto = "thin"

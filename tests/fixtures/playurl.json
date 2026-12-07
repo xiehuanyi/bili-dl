@@ -1,0 +1,8 @@
+{"code":0,"message":"0","ttl":1,"data":{"from":"local","result":"suee","quality":80,"format":"flv","timelength":278000,"accept_format":"","video_codecid":7,"seek_param":"start","seek_type":"offset",
+ "dash":{"duration":279,"minBufferTime":1.5,"video":[{"id":80,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/video.m4s","bandwidth":1000000,"mimeType":"video/mp4","codecs":"avc1.640032"}],
+  "audio":[
+   {"id":30216,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a-30216.m4s","base_url":"https://upos-sz-mirrorcos.bilivideo.com/a-30216.m4s","backupUrl":["https://upos-sz-mirrorali.bilivideo.com/a-30216.m4s"],"backup_url":["https://upos-sz-mirrorali.bilivideo.com/a-30216.m4s"],"bandwidth":67199,"mimeType":"audio/mp4","mime_type":"audio/mp4","codecs":"mp4a.40.5","codecid":0},
+   {"id":30280,"baseUrl":"https://xy1x2x3x4xy.mcdn.bilivideo.cn:4483/upgcxcode/a-30280.m4s","backupUrl":["https://upos-sz-mirrorcos.bilivideo.com/a-30280.m4s","https://upos-sz-mirrorali.bilivideo.com/a-30280.m4s"],"bandwidth":191756,"mimeType":"audio/mp4","codecs":"mp4a.40.2","codecid":0},
+   {"id":30232,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a-30232.m4s","backupUrl":null,"bandwidth":132191,"mimeType":"audio/mp4","codecs":"mp4a.40.2","codecid":0}],
+  "dolby":{"type":1,"audio":[{"id":30250,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a-30250.m4s","backupUrl":[],"bandwidth":448000,"mimeType":"audio/mp4","codecs":"ec-3","codecid":0}]},
+  "flac":{"display":true,"audio":{"id":30251,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a-30251.m4s","backupUrl":[],"bandwidth":1500000,"mimeType":"audio/mp4","codecs":"fLaC","codecid":0}}}}}
